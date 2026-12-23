@@ -3,7 +3,12 @@ import { CMS_MEDIA_DEFAULT_WIDTH, isCmsMediaWidth, type CmsMediaWidth } from "@/
 import { cmsMediaTag, vehicleMediaTag } from "@/lib/cms/tags";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+// Durée totale inchangée (10 s), répartie sur deux tentatives : un appel resté
+// bloqué, ou une erreur 5xx passagère, laisse le temps d'en refaire un. Jamais
+// de nouvelle tentative sur un 4xx (404 = image retirée, 429 = limite de débit).
 const UPSTREAM_TIMEOUT_MS = 10_000;
+const FIRST_ATTEMPT_TIMEOUT_MS = 5_000;
+const RETRY_DELAY_MS = 250;
 // Une heure, navigateur comme CDN Vercel. La purge par tag à chaque écriture
 // retire l'image bien avant ; cette heure borne l'exposition d'une image
 // dépubliée si la notification de Synergy et sa nouvelle tentative échouaient
@@ -23,6 +28,29 @@ function canonicalWidth(url: URL): CmsMediaWidth | null {
   const raw = url.searchParams.get("w") ?? "";
   const width = Number(raw);
   return isCmsMediaWidth(width) && String(width) === raw ? width : null;
+}
+
+/** Demande l'image à Synergy, avec une seule nouvelle tentative si la première est bloquée ou en 5xx. */
+async function fetchUpstream(url: string, token: string): Promise<Response> {
+  const total = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
+  const attempt = (signal: AbortSignal) =>
+    fetch(url, { headers: { Authorization: `Bearer ${token}`, Accept: "image/*" }, cache: "no-store", signal });
+
+  // Ne borne que l'attente des en-têtes : une image en cours de réception n'est
+  // pas coupée à 5 s.
+  const first = new AbortController();
+  const timer = setTimeout(() => first.abort(), FIRST_ATTEMPT_TIMEOUT_MS);
+  try {
+    const response = await attempt(AbortSignal.any([total, first.signal]));
+    if (response.status < 500) return response;
+    await response.body?.cancel().catch(() => undefined);
+  } catch {
+    // Délai dépassé ou réseau : la seconde tentative décide du résultat.
+  } finally {
+    clearTimeout(timer);
+  }
+  await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+  return attempt(total);
 }
 
 /**
@@ -56,11 +84,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
 
   try {
     const { baseUrl, token } = getSynergyDeliveryConfig();
-    const upstream = await fetch(`${baseUrl}/api/public/cms/media/${id}?w=${width}`, {
-      headers: { Authorization: `Bearer ${token}`, Accept: "image/*" },
-      cache: "no-store",
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-    });
+    const upstream = await fetchUpstream(`${baseUrl}/api/public/cms/media/${id}?w=${width}`, token);
     const contentType = upstream.headers.get("content-type") ?? "";
     if (!upstream.ok || !upstream.body || !contentType.startsWith("image/")) {
       return new Response("Not found", { status: upstream.status === 404 ? 404 : 502 });

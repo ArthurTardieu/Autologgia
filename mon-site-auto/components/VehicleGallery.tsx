@@ -1,11 +1,12 @@
 "use client";
 
 import type { PointerEvent as ReactPointerEvent } from "react";
-import { useEffect, useRef, useState } from "react";
-import Image from "next/image";
-import { getVehicleImageLoader } from "@/lib/vehicle-images";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import VehicleImage from "@/components/VehicleImage";
+import { nextPlayableIndex, type ImageOutcome } from "@/lib/image-sequence";
 
 const AUTOPLAY_MS = 4000;
+const PRELOAD_DELAY_MS = 300;
 const MOBILE_THUMB_COUNT = 4;
 const DESKTOP_THUMB_COUNT = 6;
 const THUMB_DRAG_INTENT_PX = 6;
@@ -25,23 +26,60 @@ export default function VehicleGallery({ images }: { images: GalleryImage[] }) {
   const [desktopThumbStart, setDesktopThumbStart] = useState(0);
   const [showAllImages, setShowAllImages] = useState(false);
   const [isRailInteracting, setIsRailInteracting] = useState(false);
+  // Image réellement affichée : rejoint `activeIndex` dès que celle-ci est chargée.
+  const [shownIndex, setShownIndex] = useState(0);
+  // Images déjà demandées : l'active et ses voisines, puis celles déjà vues.
+  const [mounted, setMounted] = useState<ReadonlySet<number>>(() => new Set([0]));
+  const [outcomes, setOutcomes] = useState<Record<string, ImageOutcome>>({});
+  const [elapsedKey, setElapsedKey] = useState<string | null>(null);
 
   const total = images?.length ?? 0;
+  const sources = useMemo(() => (images ?? []).map((image) => image.src), [images]);
+  const nextIndex = nextPlayableIndex(activeIndex, sources, outcomes);
+  const activeSettled = outcomes[sources[activeIndex]] !== undefined;
+
+  const handleSettled = useCallback((src: string, outcome: ImageOutcome) => {
+    setOutcomes((current) => (current[src] === outcome ? current : { ...current, [src]: outcome }));
+  }, []);
+
+  // Précharge les voisines une fois l'image active arrivée : flèches, balayage et
+  // défilement automatique restent immédiats sans demander toute la galerie d'un coup.
+  useEffect(() => {
+    if (total <= 1 || !activeSettled) return;
+    const timer = window.setTimeout(() => {
+      const wanted = [activeIndex, nextIndex, (activeIndex - 1 + total) % total];
+      setMounted((current) =>
+        wanted.every((index) => current.has(index)) ? current : new Set([...current, ...wanted]),
+      );
+    }, PRELOAD_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [activeIndex, activeSettled, nextIndex, total]);
 
   // Autoplay — redémarre proprement à chaque interaction manuelle (timerKey)
   // ou changement de hover
+  const isPlaying = total > 1 && !isHovered && !isRailInteracting && !showAllImages;
+  const slideKey = `${activeIndex}:${timerKey}`;
   useEffect(() => {
-    if (total <= 1 || isHovered || isRailInteracting || showAllImages) return;
-    const interval = setInterval(() => {
-      setActiveIndex((i) => {
-        const next = (i + 1) % total;
-        setMobileThumbStart(getThumbnailStart(next, MOBILE_THUMB_COUNT, total));
-        setDesktopThumbStart(getThumbnailStart(next, DESKTOP_THUMB_COUNT, total));
-        return next;
-      });
-    }, AUTOPLAY_MS);
-    return () => clearInterval(interval);
-  }, [total, isHovered, isRailInteracting, showAllImages, timerKey]);
+    if (!isPlaying) return;
+    const timer = window.setTimeout(() => setElapsedKey(slideKey), AUTOPLAY_MS);
+    return () => {
+      window.clearTimeout(timer);
+      setElapsedKey(null);
+    };
+  }, [isPlaying, slideKey]);
+
+  // Avance une fois la durée écoulée ET l'image suivante chargée.
+  if (
+    isPlaying &&
+    elapsedKey === slideKey &&
+    nextIndex !== activeIndex &&
+    outcomes[sources[nextIndex]] === "loaded"
+  ) {
+    setElapsedKey(null);
+    setActiveIndex(nextIndex);
+    setMobileThumbStart(getThumbnailStart(nextIndex, MOBILE_THUMB_COUNT, total));
+    setDesktopThumbStart(getThumbnailStart(nextIndex, DESKTOP_THUMB_COUNT, total));
+  }
 
   const [previousImages, setPreviousImages] = useState(images);
   if (previousImages !== images) {
@@ -50,6 +88,11 @@ export default function VehicleGallery({ images }: { images: GalleryImage[] }) {
     setMobileThumbStart(0);
     setDesktopThumbStart(0);
     setShowAllImages(false);
+    setShownIndex(0);
+    setMounted(new Set([0]));
+    setElapsedKey(null);
+  } else if (shownIndex !== activeIndex && activeSettled) {
+    setShownIndex(activeIndex);
   }
 
   if (total === 0) return null;
@@ -84,20 +127,22 @@ export default function VehicleGallery({ images }: { images: GalleryImage[] }) {
         onTouchStart={(event) => setMainTouchStartX(event.touches[0]?.clientX ?? null)}
         onTouchEnd={(event) => handleMainTouchEnd(event.changedTouches[0]?.clientX ?? 0)}
       >
-        {images.map((image, i) => (
-          <Image
-            key={`${image.src}-${i}`}
-            src={image.src}
-            loader={getVehicleImageLoader(image.src)}
-            alt={image.alt}
-            fill
-            className={`object-cover transition-opacity duration-700 ease-in-out ${
-              i === activeIndex ? "opacity-100" : "opacity-0"
-            }`}
-            priority={i === 0}
-            sizes="(max-width: 1024px) 100vw, 60vw"
-          />
-        ))}
+        {images.map((image, i) =>
+          i === activeIndex || mounted.has(i) ? (
+            <VehicleImage
+              key={`${image.src}-${i}`}
+              src={image.src}
+              onSettled={handleSettled}
+              alt={image.alt}
+              fill
+              className={`object-cover transition-opacity duration-700 ease-in-out ${
+                i === shownIndex ? "opacity-100" : "opacity-0"
+              }`}
+              priority={i === 0}
+              sizes="(max-width: 1024px) 100vw, 60vw"
+            />
+          ) : null,
+        )}
 
         {/* Flèches */}
         {total > 1 && (
@@ -278,9 +323,8 @@ function AllImagesOverlay({
                     : "border-white/10 hover:border-white/30"
                 }`}
               >
-                <Image
+                <VehicleImage
                   src={image.src}
-                  loader={getVehicleImageLoader(image.src)}
                   alt={image.alt}
                   fill
                   className="object-cover transition duration-500 group-hover:scale-105"
@@ -472,9 +516,8 @@ function ThumbnailRail({
             }`}
             style={{ flexBasis: itemBasis }}
           >
-            <Image
+            <VehicleImage
               src={image.src}
-              loader={getVehicleImageLoader(image.src)}
               alt={image.alt}
               fill
               draggable={false}

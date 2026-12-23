@@ -1,13 +1,19 @@
 "use client";
 
-import Image from "next/image";
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import VehicleImage from "@/components/VehicleImage";
+import { nextPlayableIndex, type ImageOutcome } from "@/lib/image-sequence";
 import { useMediaQuery } from "@/lib/use-media-query";
 import type { Car } from "@/lib/types";
 import { formatCarPrice, formatMileage, formatPower } from "@/lib/format";
 import { getVehicleStatusInfo } from "@/lib/vehicle-status";
-import { getVehicleImageAlt, getVehicleImageLoader, getVehicleImageUrl } from "@/lib/vehicle-images";
+import { getVehicleImageAlt, getVehicleImageUrl } from "@/lib/vehicle-images";
+
+const ROTATE_MS = 2500;
+// Une carte seulement survolée pendant un défilement rapide ne demande rien de
+// plus que sa première photo ; il reste ensuite ~1,7 s pour charger la suivante.
+const PRELOAD_DELAY_MS = 800;
 
 interface Props {
   car: Car;
@@ -30,7 +36,12 @@ export default function VehicleCard({ car, isFavorite, onToggleFavorite, priorit
   const isMobile = useMediaQuery("(max-width: 767px) and (prefers-reduced-motion: no-preference)");
   const [currentImageIndex, setCurrentImageIndex] = useState(0);
   const cardRef = useRef<HTMLDivElement>(null);
-  const [nearViewport, setNearViewport] = useState(false);
+  const [inViewport, setInViewport] = useState(false);
+  // Images montées : la première, puis une de plus à la fois, juste avant son tour.
+  const [mountedCount, setMountedCount] = useState(1);
+  const [outcomes, setOutcomes] = useState<Record<string, ImageOutcome>>({});
+  // Index de l'image dont la durée d'affichage est écoulée.
+  const [elapsedIndex, setElapsedIndex] = useState<number | null>(null);
   const statusInfo = getVehicleStatusInfo(car.status);
   const hasMultipleImages = images.length > 1;
   const formattedPrice = formatCarPrice(car.numericPrice, car.price);
@@ -41,15 +52,13 @@ export default function VehicleCard({ car, isFavorite, onToggleFavorite, priorit
     const element = cardRef.current;
     if (!isMobile || !element) return;
     if (typeof IntersectionObserver === "undefined") {
-      const timer = window.setTimeout(() => setNearViewport(true), 0);
+      const timer = window.setTimeout(() => setInViewport(true), 0);
       return () => window.clearTimeout(timer);
     }
-    const observer = new IntersectionObserver(([entry]) => {
-      if (entry.isIntersecting) {
-        setNearViewport(true);
-        observer.disconnect();
-      }
-    }, {rootMargin: "200px"});
+    // Reste branché : une carte sortie de l'écran arrête de défiler et de charger.
+    const observer = new IntersectionObserver((entries) => {
+      setInViewport(entries[entries.length - 1].isIntersecting);
+    });
     observer.observe(element);
     return () => observer.disconnect();
   }, [isMobile]);
@@ -66,18 +75,46 @@ export default function VehicleCard({ car, isFavorite, onToggleFavorite, priorit
   if (previousIdentity !== identity) {
     setPreviousIdentity(identity);
     setCurrentImageIndex(0);
+    setMountedCount(1);
+    setElapsedIndex(null);
   }
 
-  // Rotation automatique mobile — 2 500 ms, transition identique à VehicleGallery
+  const handleSettled = useCallback((src: string, outcome: ImageOutcome) => {
+    setOutcomes((current) => (current[src] === outcome ? current : { ...current, [src]: outcome }));
+  }, []);
+
+  // Rotation automatique mobile — 2 500 ms, transition identique à VehicleGallery.
+  // L'image suivante n'est demandée que carte visible et image courante arrivée,
+  // et n'est affichée qu'une fois chargée : jamais de cadre vide.
+  const sources = useMemo(() => images.map((image) => image.src), [images]);
+  const isRotating = isMobile && hasMultipleImages && inViewport;
+  const nextIndex = nextPlayableIndex(currentImageIndex, sources, outcomes);
+  const currentSettled = outcomes[sources[currentImageIndex]] !== undefined;
+
   useEffect(() => {
-    if (!isMobile || !hasMultipleImages || !nearViewport) return;
+    if (!isRotating || !currentSettled) return;
+    const timer = window.setTimeout(
+      () => setMountedCount((count) => Math.max(count, nextIndex + 1)),
+      PRELOAD_DELAY_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [currentSettled, isRotating, nextIndex]);
 
-    const interval = window.setInterval(() => {
-      setCurrentImageIndex((current) => (current + 1) % images.length);
-    }, 2500);
+  useEffect(() => {
+    if (!isRotating) return;
+    const timer = window.setTimeout(() => setElapsedIndex(currentImageIndex), ROTATE_MS);
+    return () => window.clearTimeout(timer);
+  }, [currentImageIndex, isRotating]);
 
-    return () => window.clearInterval(interval);
-  }, [hasMultipleImages, images.length, isMobile, nearViewport]);
+  if (
+    isRotating &&
+    elapsedIndex === currentImageIndex &&
+    nextIndex !== currentImageIndex &&
+    outcomes[sources[nextIndex]] === "loaded"
+  ) {
+    setElapsedIndex(null);
+    setCurrentImageIndex(nextIndex);
+  }
 
   return (
     <div ref={cardRef} className="group relative flex flex-col overflow-hidden rounded-2xl border border-white/5 bg-navy-light transition-all duration-500 hover:-translate-y-1.5 hover:border-[#C9A84C]/30 hover:shadow-[0_16px_48px_rgba(201,168,76,0.12)]">
@@ -85,13 +122,13 @@ export default function VehicleCard({ car, isFavorite, onToggleFavorite, priorit
       {/* ── Image ── */}
       <div className="relative h-56 overflow-hidden bg-navy-mid">
         {images.length > 0 ? (
-          isMobile && hasMultipleImages && nearViewport ? (
-            // Mobile : toutes les images empilées, pur cross-fade opacity — identique à VehicleGallery
-            images.map((image, index) => (
-              <Image
-                key={`${car.slug}-${index}`}
+          isMobile && hasMultipleImages ? (
+            // Mobile : images empilées au fil de la rotation, pur cross-fade opacity — identique à VehicleGallery
+            images.slice(0, mountedCount).map((image, index) => (
+              <VehicleImage
+                key={`${image.src}-${index}`}
                 src={image.src}
-                loader={getVehicleImageLoader(image.src)}
+                onSettled={handleSettled}
                 alt={image.alt}
                 fill
                 className={`object-cover transition-opacity duration-700 ease-in-out ${
@@ -103,9 +140,10 @@ export default function VehicleCard({ car, isFavorite, onToggleFavorite, priorit
             ))
           ) : (
             // Desktop : image statique avec hover scale
-            <Image
+            <VehicleImage
+              key={images[0].src}
               src={images[0].src}
-              loader={getVehicleImageLoader(images[0].src)}
+              onSettled={handleSettled}
               alt={images[0].alt}
               fill
               className="object-cover transition duration-700 group-hover:scale-105"
